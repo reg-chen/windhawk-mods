@@ -3,7 +3,7 @@
 // @name            Fluent OSD
 // @description     Native XAML on-screen displays for volume, brightness, media, mixer and Windows system events.
 // @description:zh-TW 以原生 XAML 顯示音量、亮度、媒體、混音器及 Windows 系統事件提示。
-// @version         1.1.5.2
+// @version         1.1.6.0
 // @author          Reg Chen
 // @github          https://github.com/reg-chen
 // @include         explorer.exe
@@ -6724,9 +6724,17 @@ std::shared_ptr<const OsdSettingsState> GetSettingsState() {
 using CreateWindowInBand_t =
     HWND (WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD,
                    int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID, DWORD);
+enum class DdcSource {
+    Unsupported,
+    Explorer,
+    TwinkleTray,
+    MacIslandDock,
+};
+
 // Entry points and OSD receiver lifecycle; workers keep their own handles.
 struct ModuleRuntimeState {
     bool isExplorer = false;
+    DdcSource ddcSource = DdcSource::Unsupported;
     HMODULE ddcDll = nullptr, confirmatorDll = nullptr;
     std::atomic<bool> loggedUnmapped{false};
     HANDLE uiThread = nullptr, uiReady = nullptr;
@@ -8027,9 +8035,18 @@ bool RouteNativeExtra(Kind kind, int value, int variant = 0,
 }
 
 bool DdcAllowed() {
-    return GetSettingsState()->showDdcBrightness.load(std::memory_order_relaxed) &&
-        (GetCoreState().module.isExplorer ? GetSettingsState()->fromExplorer.load(std::memory_order_relaxed)
-                      : GetSettingsState()->fromTwinkle.load(std::memory_order_relaxed));
+    const auto settings = GetSettingsState();
+    if (!settings->showDdcBrightness.load(std::memory_order_relaxed)) return false;
+    switch (GetCoreState().module.ddcSource) {
+    case DdcSource::Explorer:
+        return settings->fromExplorer.load(std::memory_order_relaxed);
+    case DdcSource::TwinkleTray:
+        return settings->fromTwinkle.load(std::memory_order_relaxed);
+    case DdcSource::MacIslandDock:
+    case DdcSource::Unsupported:
+        return false;
+    }
+    return false;
 }
 
 // Display routing is independent of native visibility. Show controls whether
@@ -12603,9 +12620,16 @@ BOOL Wh_ModInit() {
     if (!GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe))) return FALSE;
     PCWSTR name = wcsrchr(exe, L'\\');
     name = name ? name + 1 : exe;
-    GetCoreState().module.isExplorer = _wcsicmp(name, L"explorer.exe") == 0;
-    const bool isTwinkle = _wcsicmp(name, L"Twinkle Tray.exe") == 0;
-    if (!GetCoreState().module.isExplorer && !isTwinkle) return FALSE;
+    auto& module = GetCoreState().module;
+    module.isExplorer = _wcsicmp(name, L"explorer.exe") == 0;
+    if (module.isExplorer) {
+        module.ddcSource = DdcSource::Explorer;
+    } else if (_wcsicmp(name, L"Twinkle Tray.exe") == 0) {
+        module.ddcSource = DdcSource::TwinkleTray;
+    } else {
+        module.ddcSource = DdcSource::Unsupported;
+        return FALSE;
+    }
     LoadSettings();
     if (GetCoreState().module.isExplorer) {
         HookNativeOsd();
