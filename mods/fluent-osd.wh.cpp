@@ -3,7 +3,7 @@
 // @name            Fluent OSD
 // @description     Native XAML on-screen displays for volume, brightness, media, mixer and Windows system events.
 // @description:zh-TW 以原生 XAML 顯示音量、亮度、媒體、混音器及 Windows 系統事件提示。
-// @version         1.1.6.1
+// @version         1.1.7.0
 // @author          Reg Chen
 // @github          https://github.com/reg-chen
 // @include         explorer.exe
@@ -365,6 +365,11 @@ External project and product names/trademarks belong to their owners.
         - ddcFromTwinkle: true
           $name: Monitor Twinkle Tray
           $name:zh-TW: 監聽 Twinkle Tray
+        - ddcFromMacIslandDock: true
+          $name: Monitor Mac Island & Dock
+          $name:zh-TW: 監聽 Mac Island & Dock
+          $description: Requires adding * to the mod's custom process inclusion list in Advanced settings on Windhawk 2.0, then restarting the dock.
+          $description:zh-TW: Windhawk 2.0 需在此 Mod 的進階設定中將 * 加入自訂處理程序包含清單，再重新啟動 Dock。
         - ddcVcpCode: 16
           $name: Brightness VCP code (decimal; default 16 = 0x10)
           $name:zh-TW: 亮度 VCP 代碼（十進位；預設 16 = 0x10）
@@ -6609,6 +6614,7 @@ struct OsdSettingsState {
     std::atomic<bool> verticalVolumeBrightness{true};
     std::atomic<bool> fromExplorer{true};
     std::atomic<bool> fromTwinkle{true};
+    std::atomic<bool> fromMacIslandDock{true};
     std::atomic<int> vcpCode{16};
 
     std::atomic<int> globalDurationMs{3000};
@@ -7870,6 +7876,7 @@ void LoadSettings() {
     settings.verticalVolumeBrightness.store(Wh_GetIntSetting(L"CustomOSD.Layout.verticalVolumeBrightness") != 0);
     settings.fromExplorer.store(Wh_GetIntSetting(L"CustomOSD.BrightnessSources.ddcFromExplorer") != 0);
     settings.fromTwinkle.store(Wh_GetIntSetting(L"CustomOSD.BrightnessSources.ddcFromTwinkle") != 0);
+    settings.fromMacIslandDock.store(Wh_GetIntSetting(L"CustomOSD.BrightnessSources.ddcFromMacIslandDock") != 0);
     settings.vcpCode.store(std::clamp(Wh_GetIntSetting(L"CustomOSD.BrightnessSources.ddcVcpCode"), 0, 255));
     settings.globalDurationMs.store(std::clamp(
         Wh_GetIntSetting(L"CustomOSD.Timing.globalDurationMs"), 500, 20000));
@@ -8043,6 +8050,7 @@ bool DdcAllowed() {
     case DdcSource::TwinkleTray:
         return settings->fromTwinkle.load(std::memory_order_relaxed);
     case DdcSource::MacIslandDock:
+        return settings->fromMacIslandDock.load(std::memory_order_relaxed);
     case DdcSource::Unsupported:
         return false;
     }
@@ -8244,8 +8252,8 @@ void Publish(HANDLE handle, DWORD value) {
     if (!info.device[0]) {
         if (!GetCoreState().module.loggedUnmapped.exchange(true))
             Wh_Log(L"DDC target monitor unknown: handle was not observed in "
-                   L"GetPhysicalMonitorsFromHMONITOR. Fully quit/restart "
-                   L"Twinkle Tray to rebuild its physical-monitor handle map.");
+                   L"GetPhysicalMonitorsFromHMONITOR. Fully restart the "
+                   L"brightness source to rebuild its physical-monitor handle map.");
         // The Event target monitor mode must not silently move an unknown
         // target to DISPLAY1. Other output modes are location-independent.
         if (GetSettingsState()->displayOutputMode.load(std::memory_order_relaxed) == 0)
@@ -12615,28 +12623,55 @@ DWORD WINAPI UiThreadProc(void*) {
 // ============================================================
 // Windhawk module entrypoints and shutdown lifecycle
 // ============================================================
+static DdcSource IdentifyDdcSource(PCWSTR name) {
+    if (_wcsicmp(name, L"explorer.exe") == 0) return DdcSource::Explorer;
+    if (_wcsicmp(name, L"Twinkle Tray.exe") == 0) return DdcSource::TwinkleTray;
+    if (_wcsicmp(name, L"windhawk.exe") != 0 &&
+        _wcsicmp(name, L"windhawk-mod.exe") != 0 &&
+        _wcsicmp(name, L"windhawk-mod-uiaccess.exe") != 0 &&
+        _wcsicmp(name, L"windhawk-mod-elevated.exe") != 0)
+        return DdcSource::Unsupported;
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return DdcSource::Unsupported;
+    DdcSource source = DdcSource::Unsupported;
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (wcscmp(argv[i], L"-tool-mod") != 0 &&
+            wcscmp(argv[i], L"-windhawk-tool-mod") != 0)
+            continue;
+        if (wcscmp(argv[i + 1], L"mac-island-dock") == 0 ||
+            wcscmp(argv[i + 1], L"local@mac-island-dock") == 0)
+            source = DdcSource::MacIslandDock;
+        else {
+            source = DdcSource::Unsupported;
+            break;
+        }
+        ++i;
+    }
+    LocalFree(argv);
+    return source;
+}
+
 BOOL Wh_ModInit() {
     WCHAR exe[MAX_PATH]{};
     if (!GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe))) return FALSE;
     PCWSTR name = wcsrchr(exe, L'\\');
     name = name ? name + 1 : exe;
+    // Reject unrelated processes before initializing module state or hooks.
+    const DdcSource source = IdentifyDdcSource(name);
+    if (source == DdcSource::Unsupported) return FALSE;
     auto& module = GetCoreState().module;
-    module.isExplorer = _wcsicmp(name, L"explorer.exe") == 0;
-    if (module.isExplorer) {
-        module.ddcSource = DdcSource::Explorer;
-    } else if (_wcsicmp(name, L"Twinkle Tray.exe") == 0) {
-        module.ddcSource = DdcSource::TwinkleTray;
-    } else {
-        module.ddcSource = DdcSource::Unsupported;
-        return FALSE;
-    }
+    module.ddcSource = source;
+    module.isExplorer = source == DdcSource::Explorer;
     LoadSettings();
     if (GetCoreState().module.isExplorer) {
         HookNativeOsd();
         HookShellInputSiteCreation();
     }
     HookDdc();
-    Wh_Log(L"Fluent OSD v%s initialized (%s)", WH_MOD_VERSION, name);
+    Wh_Log(L"Fluent OSD v%s initialized (%s%s)", WH_MOD_VERSION, name,
+           source == DdcSource::MacIslandDock ? L", Mac Island & Dock" : L"");
     return TRUE;
 }
 
