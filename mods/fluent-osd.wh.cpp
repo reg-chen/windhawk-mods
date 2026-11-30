@@ -3,7 +3,7 @@
 // @name            Fluent OSD
 // @description     Native XAML on-screen displays for volume, brightness, media, mixer and Windows system events.
 // @description:zh-TW 以原生 XAML 顯示音量、亮度、媒體、混音器及 Windows 系統事件提示。
-// @version         1.1.6.2
+// @version         1.1.6.3
 // @author          Reg Chen
 // @github          https://github.com/reg-chen
 // @include         explorer.exe
@@ -8193,6 +8193,11 @@ GetPhysical_t GetPhysicalOriginal = nullptr;
 BOOL WINAPI GetPhysicalHook(HMONITOR display, DWORD count,
                             LPPHYSICAL_MONITOR items) {
     BOOL ok = GetPhysicalOriginal(display, count, items);
+    const DWORD lastError = GetLastError();
+    if (GetCoreState().module.ddcSource == DdcSource::MacIslandDock)
+        Wh_Log(L"DDC/MacIsland: GetPhysicalMonitors count=%lu ok=%d error=%lu",
+               count, ok, ok ? 0UL : lastError);
+    SetLastError(lastError);
     if (!ok || !items || !count || count > 32) return ok;
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
@@ -8220,6 +8225,12 @@ GetBrightness_t GetBrightnessOriginal = nullptr;
 BOOL WINAPI GetBrightnessHook(HANDLE handle, LPDWORD low, LPDWORD current,
                               LPDWORD high) {
     BOOL ok = GetBrightnessOriginal(handle, low, current, high);
+    const DWORD lastError = GetLastError();
+    if (GetCoreState().module.ddcSource == DdcSource::MacIslandDock)
+        Wh_Log(L"DDC/MacIsland: GetMonitorBrightness ok=%d current=%lu range=%lu..%lu error=%lu",
+               ok, ok && current ? *current : 0UL, ok && low ? *low : 0UL,
+               ok && high ? *high : 0UL, ok ? 0UL : lastError);
+    SetLastError(lastError);
     if (ok && low && high)
         GetBrightnessState().ddc.UpdateHandleRange(handle, *low, *high);
     if (ok && current && !DdcRuntimeState::insideHighLevelSet)
@@ -8327,6 +8338,29 @@ BOOL WINAPI SetVcpHook(HANDLE handle, BYTE code, DWORD value) {
     return ok;
 }
 
+// Diagnostic only: SDR white-level writes are not physical DDC/CI events.
+using DisplayConfigSetDeviceInfo_t = LONG(WINAPI*)(DISPLAYCONFIG_DEVICE_INFO_HEADER*);
+DisplayConfigSetDeviceInfo_t DisplayConfigSetDeviceInfoOriginal = nullptr;
+LONG WINAPI DisplayConfigSetDeviceInfoHook(DISPLAYCONFIG_DEVICE_INFO_HEADER* request) {
+    const LONG result = DisplayConfigSetDeviceInfoOriginal(request);
+    const DWORD lastError = GetLastError();
+    if (request && static_cast<UINT32>(request->type) == 0xFFFFFFEEu)
+        Wh_Log(L"DDC/MacIsland: HDR SDR white level request size=%u target=%u result=%ld",
+               request->size, request->id, result);
+    SetLastError(lastError);
+    return result;
+}
+
+void HookMacIslandHdrTrace() {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    void* address = user32 ? reinterpret_cast<void*>(
+        GetProcAddress(user32, "DisplayConfigSetDeviceInfo")) : nullptr;
+    const bool hooked = address && Wh_SetFunctionHook(address,
+        reinterpret_cast<void*>(DisplayConfigSetDeviceInfoHook),
+        reinterpret_cast<void**>(&DisplayConfigSetDeviceInfoOriginal));
+    Wh_Log(L"DDC/MacIsland: HDR trace hook=%d", hooked);
+}
+
 void HookDdc() {
     GetCoreState().module.ddcDll = LoadLibraryExW(L"dxva2.dll", nullptr,
                               LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -8346,8 +8380,11 @@ void HookDdc() {
     };
     for (auto& e : entries) {
         void* address = reinterpret_cast<void*>(GetProcAddress(GetCoreState().module.ddcDll, e.name));
-        if (!address || !Wh_SetFunctionHook(address, e.detour, e.original))
+        const bool hooked = address && Wh_SetFunctionHook(address, e.detour, e.original);
+        if (!hooked)
             Wh_Log(L"DDC Hook failed: %hs", e.name);
+        else if (GetCoreState().module.ddcSource == DdcSource::MacIslandDock)
+            Wh_Log(L"DDC/MacIsland: hook registered %hs", e.name);
     }
 }
 
@@ -12691,6 +12728,7 @@ BOOL Wh_ModInit() {
     }
     HookDdc();
     if (source == DdcSource::MacIslandDock) {
+        HookMacIslandHdrTrace();
         const auto settings = GetSettingsState();
         Wh_Log(L"DDC/MacIsland: settings show=%d source=%d output=%d vcp=%d",
                settings->showDdcBrightness.load(), settings->fromMacIslandDock.load(),
