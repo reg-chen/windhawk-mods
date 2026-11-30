@@ -3,7 +3,7 @@
 // @name            Fluent OSD
 // @description     Native XAML on-screen displays for volume, brightness, media, mixer and Windows system events.
 // @description:zh-TW 以原生 XAML 顯示音量、亮度、媒體、混音器及 Windows 系統事件提示。
-// @version         1.1.6.3
+// @version         1.1.7.0
 // @author          Reg Chen
 // @github          https://github.com/reg-chen
 // @include         explorer.exe
@@ -103,6 +103,14 @@ When using **Twinkle Tray** for DDC/CI brightness control, open
 This disables Twinkle Tray's own brightness overlay without disabling DDC/CI
 brightness control, preventing overlapping indicators. Fluent OSD does not
 change Twinkle Tray's settings or force-hide its overlay.
+
+### Mac Island & Dock coexistence
+
+On Windhawk 2.0, add `*` to Fluent OSD's custom process inclusion list
+and restart Mac Island & Dock. Its source switch covers physical DDC/CI
+and HDR SDR content brightness. HDR events display the source monitor's
+0–100% level using the existing brightness OSD, but are view-only;
+the physical DDC/CI slider must not write an SDR white-level value.
 
 ## Custom background brushes
 
@@ -1133,6 +1141,7 @@ struct Snapshot {
     int percent = 0;
     int rawValue = 0;
     bool valueKnown = true;
+    bool readOnlyLevel = false; // Observed HDR SDR white level, not physical DDC.
     bool muted = false;
     bool statusActive = false;
     bool statusFontIcon = false;
@@ -3843,7 +3852,7 @@ bool InHitRegion(double x, double y, double left, double top,
 }
 
 void DragTrack(State& state, double x, double y) {
-    if (!state.current.valueKnown || state.trackW <= 0.0 ||
+    if (state.current.readOnlyLevel || !state.current.valueKnown || state.trackW <= 0.0 ||
         state.trackH <= 0.0) return;
     const bool vertical = state.current.vertical;
     const int percent = osd_input::TrackPercent(
@@ -3861,7 +3870,7 @@ void DragTrack(State& state, double x, double y) {
 }
 
 [[maybe_unused]] void PointerPressed(State& state, const xinput::PointerRoutedEventArgs& args) {
-    if (!state.canvas || !state.host ||
+    if (!state.canvas || !state.host || state.current.readOnlyLevel ||
         (state.current.kind == LevelKind::LockStatus ||
          state.current.kind == LevelKind::NativeEvent ||
          state.current.kind == LevelKind::Mixer ||
@@ -3922,7 +3931,7 @@ void DragTrack(State& state, double x, double y) {
 }
 
 [[maybe_unused]] void PointerWheel(State& state, const xinput::PointerRoutedEventArgs& args) {
-    if (!state.current.valueKnown ||
+    if (state.current.readOnlyLevel || !state.current.valueKnown ||
         state.current.kind == LevelKind::LockStatus ||
         state.current.kind == LevelKind::NoticeStatus ||
         state.current.kind == LevelKind::NativeEvent ||
@@ -5404,6 +5413,8 @@ void DrawSnapshot(State& state, const Snapshot& value) {
     state.levelSlider.Visibility(nativeLevel
         ? wx::Visibility::Visible : wx::Visibility::Collapsed);
     state.levelSlider.IsEnabled(nativeLevel);
+    state.levelSlider.IsHitTestVisible(!value.readOnlyLevel);
+    state.levelSlider.IsTabStop(!value.readOnlyLevel);
     state.levelSlider.Orientation(value.vertical
         ? controls::Orientation::Vertical : controls::Orientation::Horizontal);
     state.levelSlider.IsDirectionReversed(false);
@@ -5769,7 +5780,7 @@ void CreateContent(State& state) {
     levelSlider.MinHeight(0.0);
     levelSlider.IsThumbToolTipEnabled(false);
     levelSlider.ValueChanged([&state](auto const&, auto const& args) {
-        if (state.levelPopulating || !state.current.valueKnown ||
+        if (state.levelPopulating || state.current.readOnlyLevel || !state.current.valueKnown ||
             (state.current.kind != LevelKind::Volume &&
              state.current.kind != LevelKind::NativeBrightness &&
              state.current.kind != LevelKind::DdcBrightness)) return;
@@ -6383,6 +6394,8 @@ constexpr INT64 kMaxMediaLag100ns = INT64(24) * 60 * 60 * 10000000;
 constexpr uint32_t kMaxArtworkBytes = 1024u * 1024u;
 constexpr size_t kMaxMediaSessions = 32; // Bound the UI-only GSMTC selector.
 constexpr DWORD kMaxVcpValue = 0xFFFF;
+// Reserved wire identity: never a physical DDC/CI monitor index.
+constexpr DWORD kHdrSdrWhiteLevelIndex = 32;
 // Unified logical canvas for status-only OSDs: lock keys, native events,
 // USB, Bluetooth, network and text-only clipboard notices.
 constexpr float kStatusNoticeWidth = 296.0f;
@@ -8257,6 +8270,24 @@ void QueueBrightnessWheelTask(const BrightnessWheelTask& task) {
     GetBrightnessState().writer.EnqueueAndSignal(task);
 }
 
+void SendBrightnessEvent(BrightnessEvent& ev, bool trace) {
+    // Shared wire transport for physical DDC/CI and HDR SDR white level.
+    HWND target = FindWindowExW(HWND_MESSAGE, nullptr, kWindowClass, nullptr);
+    if (!target) {
+        if (trace) Wh_Log(L"DDC/MacIsland: Explorer receiver not found");
+        return;
+    }
+    COPYDATASTRUCT payload{kCopyDataTag, sizeof(ev), &ev};
+    DWORD_PTR result = 0;
+    if (trace) SetLastError(ERROR_SUCCESS);
+    const LRESULT sent = SendMessageTimeoutW(target, WM_COPYDATA, 0,
+                        reinterpret_cast<LPARAM>(&payload),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &result);
+    const DWORD sendError = GetLastError();
+    if (trace) Wh_Log(L"DDC/MacIsland: IPC sent=%d accepted=%d error=%lu",
+                      sent != 0, result != 0, sent ? 0UL : sendError);
+}
+
 void Publish(HANDLE handle, DWORD value) {
     const bool trace = GetCoreState().module.ddcSource == DdcSource::MacIslandDock;
     if (!DdcAllowed()) {
@@ -8285,22 +8316,7 @@ void Publish(HANDLE handle, DWORD value) {
     ev.maximum = info.maximum;
     ev.producerPid = GetCurrentProcessId();
 
-    // The receiver is a message-only window in Explorer's dedicated UI
-    // thread. WM_COPYDATA safely copies our stack payload across processes.
-    HWND target = FindWindowExW(HWND_MESSAGE, nullptr, kWindowClass, nullptr);
-    if (!target) {
-        if (trace) Wh_Log(L"DDC/MacIsland: Explorer receiver not found");
-        return;
-    }
-    COPYDATASTRUCT payload{kCopyDataTag, sizeof(ev), &ev};
-    DWORD_PTR result = 0;
-    if (trace) SetLastError(ERROR_SUCCESS);
-    const LRESULT sent = SendMessageTimeoutW(target, WM_COPYDATA, 0,
-                        reinterpret_cast<LPARAM>(&payload),
-                        SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &result);
-    const DWORD sendError = GetLastError();
-    if (trace) Wh_Log(L"DDC/MacIsland: IPC sent=%d accepted=%d error=%lu",
-                      sent != 0, result != 0, sent ? 0UL : sendError);
+    SendBrightnessEvent(ev, trace);
 }
 
 using SetBrightness_t = BOOL(WINAPI*)(HANDLE, DWORD);
@@ -8338,27 +8354,114 @@ BOOL WINAPI SetVcpHook(HANDLE handle, BYTE code, DWORD value) {
     return ok;
 }
 
-// Diagnostic only: SDR white-level writes are not physical DDC/CI events.
+// Mac Island & Dock writes HDR SDR content brightness instead of DDC/CI
+// when HDR is enabled. The undocumented setter is isolated to this hook;
+// the public display configuration APIs resolve its target to a GDI source.
+constexpr UINT32 kSetSdrWhiteLevelRequest = 0xFFFFFFEEu;
+constexpr DWORD kSdrWhiteLevelBase = 1000;
+constexpr DWORD kSdrWhiteLevelStep = 50;
+struct SetSdrWhiteLevelRequest {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    ULONG level;
+    BYTE finalValue;
+};
+static_assert(sizeof(SetSdrWhiteLevelRequest) == 28);
+struct GetSdrWhiteLevelRequest {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    ULONG level;
+};
+static_assert(sizeof(GetSdrWhiteLevelRequest) == 24);
+
+bool ResolveHdrTargetDevice(const DISPLAYCONFIG_DEVICE_INFO_HEADER& target,
+                            WCHAR (&device)[CCHDEVICENAME]) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        UINT32 pathCount = 0, modeCount = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount,
+                &modeCount) != ERROR_SUCCESS || !pathCount ||
+            pathCount > 4096 || modeCount > 4096) return false;
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+        const LONG result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,
+            &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
+        if (result == ERROR_INSUFFICIENT_BUFFER) continue;
+        if (result != ERROR_SUCCESS) return false;
+        for (UINT32 i = 0; i < pathCount; ++i) {
+            const auto& path = paths[i];
+            if (path.targetInfo.id != target.id ||
+                path.targetInfo.adapterId.HighPart != target.adapterId.HighPart ||
+                path.targetInfo.adapterId.LowPart != target.adapterId.LowPart)
+                continue;
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+            name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            name.header.size = sizeof(name);
+            name.header.adapterId = path.sourceInfo.adapterId;
+            name.header.id = path.sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS ||
+                !name.viewGdiDeviceName[0]) return false;
+            wcscpy_s(device, name.viewGdiDeviceName);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 using DisplayConfigSetDeviceInfo_t = LONG(WINAPI*)(DISPLAYCONFIG_DEVICE_INFO_HEADER*);
 DisplayConfigSetDeviceInfo_t DisplayConfigSetDeviceInfoOriginal = nullptr;
 LONG WINAPI DisplayConfigSetDeviceInfoHook(DISPLAYCONFIG_DEVICE_INFO_HEADER* request) {
+    const DWORD entryError = GetLastError();
+    SetSdrWhiteLevelRequest hdr{};
+    bool observe = request && DdcAllowed() &&
+        static_cast<UINT32>(request->type) == kSetSdrWhiteLevelRequest &&
+        request->size == sizeof(hdr);
+    bool previousKnown = false;
+    GetSdrWhiteLevelRequest previous{};
+    if (observe) {
+        memcpy(&hdr, request, sizeof(hdr));
+        observe = hdr.level >= kSdrWhiteLevelBase &&
+            hdr.level <= kSdrWhiteLevelBase + 100 * kSdrWhiteLevelStep;
+        if (observe && hdr.level != kSdrWhiteLevelBase &&
+            hdr.level != kSdrWhiteLevelBase + 100 * kSdrWhiteLevelStep) {
+            previous.header = hdr.header;
+            // GET_SDR_WHITE_LEVEL = 11; local layout supports older SDKs.
+            previous.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(11);
+            previous.header.size = sizeof(previous);
+            previousKnown = DisplayConfigGetDeviceInfo(&previous.header) == ERROR_SUCCESS;
+        }
+    }
+    SetLastError(entryError);
     const LONG result = DisplayConfigSetDeviceInfoOriginal(request);
     const DWORD lastError = GetLastError();
-    if (request && static_cast<UINT32>(request->type) == 0xFFFFFFEEu)
-        Wh_Log(L"DDC/MacIsland: HDR SDR white level request size=%u target=%u result=%ld",
-               request->size, request->id, result);
+    if (observe && result == ERROR_SUCCESS &&
+        (!previousKnown || previous.level != hdr.level)) {
+        BrightnessEvent ev{};
+        ev.magic = kEventMagic;
+        ev.physicalIndex = kHdrSdrWhiteLevelIndex;
+        ev.minimum = 0;
+        ev.maximum = 100;
+        ev.value = (hdr.level - kSdrWhiteLevelBase + kSdrWhiteLevelStep / 2) /
+            kSdrWhiteLevelStep;
+        ev.producerPid = GetCurrentProcessId();
+        if (ResolveHdrTargetDevice(hdr.header, ev.device)) {
+            Wh_Log(L"DDC/MacIsland: HDR publish device=%s target=%u level=%lu percent=%lu",
+                   ev.device, hdr.header.id, hdr.level, ev.value);
+            SendBrightnessEvent(ev, true);
+        } else {
+            Wh_Log(L"DDC/MacIsland: HDR target unresolved id=%u", hdr.header.id);
+        }
+    }
     SetLastError(lastError);
     return result;
 }
 
-void HookMacIslandHdrTrace() {
+void HookMacIslandHdr() {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     void* address = user32 ? reinterpret_cast<void*>(
         GetProcAddress(user32, "DisplayConfigSetDeviceInfo")) : nullptr;
     const bool hooked = address && Wh_SetFunctionHook(address,
         reinterpret_cast<void*>(DisplayConfigSetDeviceInfoHook),
         reinterpret_cast<void**>(&DisplayConfigSetDeviceInfoOriginal));
-    Wh_Log(L"DDC/MacIsland: HDR trace hook=%d", hooked);
+    Wh_Log(L"DDC/MacIsland: HDR brightness hook=%d", hooked);
 }
 
 void HookDdc() {
@@ -10399,6 +10502,7 @@ bool ShowXamlDdcTargets(
             std::to_wstring(ev.physicalIndex);
         wcscpy_s(snapshot.device, ev.device);
         snapshot.physicalIndex = ev.physicalIndex;
+        snapshot.readOnlyLevel = ev.physicalIndex == kHdrSdrWhiteLevelIndex;
         snapshot.minimum = ev.minimum;
         snapshot.maximum = ev.maximum;
         snapshot.rawValue = static_cast<int>(ev.value);
@@ -10520,7 +10624,9 @@ void DisplayDdcBatch() {
             auto it = std::find_if(GetBrightnessState().ddc.targets.begin(),
                                    GetBrightnessState().ddc.targets.end(), sameDevice);
             if (it != GetBrightnessState().ddc.targets.end()) {
-                valueChanged = it->event.value != ev.value;
+                valueChanged = it->event.value != ev.value ||
+                    (ev.physicalIndex == kHdrSdrWhiteLevelIndex &&
+                     (ev.value == 0 || ev.value == 100));
                 it->event = ev; // Preserve the latest range even for same-value writes.
                 if (valueChanged) it->expiresAt = expiry;
             } else if (GetBrightnessState().ddc.targets.size() < kMaxDdcTargets) {
@@ -10658,7 +10764,8 @@ bool WriteNativeBrightnessWmi(BYTE percent) {
 }
 
 bool WriteExternalBrightnessDdc(const BrightnessWheelTask& task) {
-    if (!task.monitor.device[0]) return false; // Never guess the monitor.
+    if (!task.monitor.device[0] ||
+        task.monitor.physicalIndex == kHdrSdrWhiteLevelIndex) return false;
     FindDisplay display{};
     wcscpy_s(display.name, task.monitor.device);
     EnumDisplayMonitors(nullptr, nullptr, FindDisplayCallback,
@@ -12126,7 +12233,8 @@ ControlEffects ApplyOsdCommands(
             });
         if (selected == GetBrightnessState().ddc.targets.end()) continue;
         auto& event = selected->event;
-        if (event.maximum <= event.minimum) continue; // Unknown range.
+        if (event.physicalIndex == kHdrSdrWhiteLevelIndex ||
+            event.maximum <= event.minimum) continue; // Read-only HDR or unknown range.
         // Keep the actively edited physical target in the XAML batch.
         selected->expiresAt = GetTickCount64() +
             OsdDuration(DurationKind::DdcBrightness);
@@ -12575,7 +12683,9 @@ LRESULT CALLBACK UiWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!terminator || GetCoreState().module.closing.load()) return FALSE;
         // DDC/CI VCP values are 16-bit. Reject malformed cross-process
         // notices before their values can influence slider geometry.
-        if (ev.physicalIndex >= 32 ||
+        const bool hdr = ev.physicalIndex == kHdrSdrWhiteLevelIndex;
+        if ((hdr && (!ev.device[0] || ev.minimum != 0 || ev.maximum != 100)) ||
+            (!hdr && ev.physicalIndex >= 32) ||
             ev.value > kMaxVcpValue || ev.minimum > kMaxVcpValue ||
             ev.maximum > kMaxVcpValue ||
             (ev.maximum == 0 && ev.minimum != 0) ||
@@ -12728,7 +12838,7 @@ BOOL Wh_ModInit() {
     }
     HookDdc();
     if (source == DdcSource::MacIslandDock) {
-        HookMacIslandHdrTrace();
+        HookMacIslandHdr();
         const auto settings = GetSettingsState();
         Wh_Log(L"DDC/MacIsland: settings show=%d source=%d output=%d vcp=%d",
                settings->showDdcBrightness.load(), settings->fromMacIslandDock.load(),
