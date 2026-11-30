@@ -3,7 +3,7 @@
 // @name            Fluent OSD
 // @description     Native XAML on-screen displays for volume, brightness, media, mixer and Windows system events.
 // @description:zh-TW 以原生 XAML 顯示音量、亮度、媒體、混音器及 Windows 系統事件提示。
-// @version         1.1.6.0
+// @version         1.1.6.1
 // @author          Reg Chen
 // @github          https://github.com/reg-chen
 // @include         explorer.exe
@@ -637,7 +637,7 @@ External project and product names/trademarks belong to their owners.
               $name:zh-TW: 水平 OSD 高度（邏輯像素）
               $description: Main volume and brightness OSD canvas height. SMTC and Mixer use an independently adjustable expanded height.
               $description:zh-TW: 主音量及亮度 OSD 的畫布高度；SMTC 與混音器使用獨立可調的展開高度。
-              #! $min: 80
+              #! $min: 72
               #! $max: 220
             - verticalOsdWidth: 72
               $name: Vertical OSD width (logical px)
