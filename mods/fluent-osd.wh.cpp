@@ -3,7 +3,7 @@
 // @name            Fluent OSD
 // @description     Native XAML on-screen displays for volume, brightness, media, mixer and Windows system events.
 // @description:zh-TW 以原生 XAML 顯示音量、亮度、媒體、混音器及 Windows 系統事件提示。
-// @version         1.1.7.0
+// @version         1.1.6.2
 // @author          Reg Chen
 // @github          https://github.com/reg-chen
 // @include         explorer.exe
@@ -8247,8 +8247,14 @@ void QueueBrightnessWheelTask(const BrightnessWheelTask& task) {
 }
 
 void Publish(HANDLE handle, DWORD value) {
-    if (!DdcAllowed()) return;
+    const bool trace = GetCoreState().module.ddcSource == DdcSource::MacIslandDock;
+    if (!DdcAllowed()) {
+        if (trace) Wh_Log(L"DDC/MacIsland: event disabled by settings");
+        return;
+    }
     PhysicalInfo info = GetBrightnessState().ddc.LookupHandle(handle);
+    if (trace) Wh_Log(L"DDC/MacIsland: publish device=%s index=%lu value=%lu range=%lu..%lu", 
+                      info.device, info.physicalIndex, value, info.minimum, info.maximum);
     if (!info.device[0]) {
         if (!GetCoreState().module.loggedUnmapped.exchange(true))
             Wh_Log(L"DDC target monitor unknown: handle was not observed in "
@@ -8271,12 +8277,19 @@ void Publish(HANDLE handle, DWORD value) {
     // The receiver is a message-only window in Explorer's dedicated UI
     // thread. WM_COPYDATA safely copies our stack payload across processes.
     HWND target = FindWindowExW(HWND_MESSAGE, nullptr, kWindowClass, nullptr);
-    if (!target) return;
+    if (!target) {
+        if (trace) Wh_Log(L"DDC/MacIsland: Explorer receiver not found");
+        return;
+    }
     COPYDATASTRUCT payload{kCopyDataTag, sizeof(ev), &ev};
     DWORD_PTR result = 0;
-    SendMessageTimeoutW(target, WM_COPYDATA, 0,
+    if (trace) SetLastError(ERROR_SUCCESS);
+    const LRESULT sent = SendMessageTimeoutW(target, WM_COPYDATA, 0,
                         reinterpret_cast<LPARAM>(&payload),
                         SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &result);
+    const DWORD sendError = GetLastError();
+    if (trace) Wh_Log(L"DDC/MacIsland: IPC sent=%d accepted=%d error=%lu",
+                      sent != 0, result != 0, sent ? 0UL : sendError);
 }
 
 using SetBrightness_t = BOOL(WINAPI*)(HANDLE, DWORD);
@@ -8287,9 +8300,12 @@ BOOL WINAPI SetBrightnessHook(HANDLE handle, DWORD value) {
     BOOL ok = SetBrightnessOriginal(handle, value);
     DWORD lastError = GetLastError();
     DdcRuntimeState::insideHighLevelSet = prior;
-    if (ok && !prior &&
-        GetBrightnessState().ddc.RecordSuccessfulWrite(handle, value))
-        Publish(handle, value);
+    const bool changed = ok && !prior &&
+        GetBrightnessState().ddc.RecordSuccessfulWrite(handle, value);
+    if (GetCoreState().module.ddcSource == DdcSource::MacIslandDock)
+        Wh_Log(L"DDC/MacIsland: SetMonitorBrightness value=%lu ok=%d nested=%d changed=%d error=%lu",
+               value, ok, prior, changed, ok ? 0UL : lastError);
+    if (changed) Publish(handle, value);
     SetLastError(lastError);
     return ok;
 }
@@ -8299,10 +8315,14 @@ SetVcp_t SetVcpOriginal = nullptr;
 BOOL WINAPI SetVcpHook(HANDLE handle, BYTE code, DWORD value) {
     BOOL ok = SetVcpOriginal(handle, code, value);
     DWORD lastError = GetLastError();
-    if (ok && !DdcRuntimeState::insideHighLevelSet &&
-        code == static_cast<BYTE>(GetSettingsState()->vcpCode.load()) &&
-        GetBrightnessState().ddc.RecordSuccessfulWrite(handle, value))
-        Publish(handle, value);
+    const bool nested = DdcRuntimeState::insideHighLevelSet;
+    const bool matches = code == static_cast<BYTE>(GetSettingsState()->vcpCode.load());
+    const bool changed = ok && !nested && matches &&
+        GetBrightnessState().ddc.RecordSuccessfulWrite(handle, value);
+    if (GetCoreState().module.ddcSource == DdcSource::MacIslandDock)
+        Wh_Log(L"DDC/MacIsland: SetVCPFeature code=0x%02X value=%lu ok=%d nested=%d matches=%d changed=%d error=%lu",
+               static_cast<unsigned int>(code), value, ok, nested, matches, changed, ok ? 0UL : lastError);
+    if (changed) Publish(handle, value);
     SetLastError(lastError);
     return ok;
 }
@@ -12670,6 +12690,12 @@ BOOL Wh_ModInit() {
         HookShellInputSiteCreation();
     }
     HookDdc();
+    if (source == DdcSource::MacIslandDock) {
+        const auto settings = GetSettingsState();
+        Wh_Log(L"DDC/MacIsland: settings show=%d source=%d output=%d vcp=%d",
+               settings->showDdcBrightness.load(), settings->fromMacIslandDock.load(),
+               settings->displayOutputMode.load(), settings->vcpCode.load());
+    }
     Wh_Log(L"Fluent OSD v%s initialized (%s%s)", WH_MOD_VERSION, name,
            source == DdcSource::MacIslandDock ? L", Mac Island & Dock" : L"");
     return TRUE;
